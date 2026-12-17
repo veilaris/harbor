@@ -28,6 +28,8 @@ Group them any way you like, for example *Work*, *Personal* or *Experiments*, an
 - **Safe.** Removing a group or project never touches the files on disk.
 - **No dependencies.** Harbor uses only the Python standard library (tkinter).
 - **Dark and light theme.** Switch with the ☀ / ☾ button in the sidebar. The first launch follows the Windows theme.
+- **One window.** If Harbor is already open, launching it again brings up the existing window instead of opening a second one.
+- **Shared instructions for Claude.** The "✎ Claude instructions" screen edits one `CLAUDE.md` for all projects: how Claude addresses you, its tone, what it knows about you. Harbor writes it to `~/.claude/CLAUDE.md` of your account and of the Lagoon account.
 - **Lagoon, a space for Claude.** Claude Code works without permission prompts but can't see your personal files. See [below](#lagoon-claude-without-prompts-without-access-to-your-files).
 
 ## Lagoon: Claude without prompts, without access to your files
@@ -57,6 +59,8 @@ Lagoon solves this with Windows itself. Claude runs under a **separate Windows a
 - **Closing or opening a folder** adds a deny or allow rule for the Lagoon account to that folder's permissions (`icacls`). A rule on a subfolder takes priority over the one on the drive, so "close the whole drive, open one folder" works. Your own account and your programs are not affected.
 - **The lists on the screen** are built from the folders' real permissions, not from Harbor's memory, so changes made by hand in a folder's properties show up too.
 - **System folders** (`Windows`, `Program Files`, `ProgramData`, the `C:\` drive itself) can't be closed: without them the Lagoon account can't run programs.
+- **The path to an open folder.** If you open a folder inside a closed location (for example `C:\Users\<you>\Documents\ComfyUI`), Harbor lets Lagoon see the folders above it, but not their contents: otherwise Windows wouldn't let it walk down the path.
+- **Running other programs in Lagoon.** `harbor.pyw --run-in-lagoon <program> [arguments]` starts a program as Lagoon with the saved password. Handy for shortcuts, for example to open OpenCode in Lagoon.
 
 ### Limitations
 
@@ -90,6 +94,7 @@ pythonw harbor.pyw
 |---|---|
 | `harbor.pyw` | The whole app, a single tkinter file. `.pyw` runs without a console window. |
 | `harbor.json` | Your groups, projects and Lagoon lists, created next to the script on first use. It is excluded from git. |
+| `claude-instructions.md` | The text of your shared Claude instructions. Also personal and excluded from git. |
 | `install_shortcut.ps1` | Creates the desktop shortcut with the Harbor icon. |
 
 Harbor finds VS Code through `code` in `PATH` or the standard install locations and launches `Code.exe` directly, so no console window flashes.

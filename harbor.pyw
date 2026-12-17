@@ -13,8 +13,10 @@ import re
 import shutil
 import string
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -131,6 +133,55 @@ def save_data(data):
     os.replace(tmp, DATA_FILE)
 
 
+# ---------- общие инструкции для Claude ----------
+# Claude Code читает ~/.claude/CLAUDE.md в каждом разговоре, в любом проекте.
+# Текст хранится рядом с Harbor и при сохранении копируется в CLAUDE.md твоей учётки и учётки Lagoon.
+# (Подключить общий файл строкой «@путь» нельзя: файлы извне проекта Claude Code не подгружает.)
+
+INSTRUCTIONS_FILE = APP_DIR / "claude-instructions.md"
+USER_CLAUDE_MD = Path.home() / ".claude" / "CLAUDE.md"
+INSTRUCTIONS_TEMPLATE = """# Обо мне
+- Как меня зовут и как ко мне обращаться.
+- Чем я занимаюсь, на чём пишу, какая у меня система.
+
+# Как общаться
+- На каком языке, каким тоном, насколько подробно.
+
+# Технические правила
+- Что Claude всегда должен учитывать в моих проектах.
+"""
+
+
+def load_instructions():
+    """Текст инструкций: из файла Harbor, а если его ещё нет — из уже существующего CLAUDE.md, чтобы ничего не потерять."""
+    for f in (INSTRUCTIONS_FILE, USER_CLAUDE_MD):
+        try:
+            return f.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+    return INSTRUCTIONS_TEMPLATE
+
+
+def save_instructions(text):
+    """Сохраняет текст у Harbor и в CLAUDE.md твоей учётки (без BOM: иначе Claude спотыкается о первую строку)."""
+    if not text.endswith("\n"):
+        text += "\n"
+    # чужой CLAUDE.md, написанный не через Harbor, перед первой перезаписью сохраняем в .bak
+    try:
+        old = USER_CLAUDE_MD.read_text(encoding="utf-8-sig")
+        ours = INSTRUCTIONS_FILE.read_text(encoding="utf-8-sig") if INSTRUCTIONS_FILE.exists() else None
+        backup = USER_CLAUDE_MD.with_name("CLAUDE.md.bak")
+        if old not in (text, ours) and not backup.exists():
+            backup.write_text(old, encoding="utf-8")
+    except OSError:
+        pass
+    for f in (INSTRUCTIONS_FILE, USER_CLAUDE_MD):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, f)
+
+
 # ---------- VS Code ----------
 
 def find_vscode():
@@ -177,8 +228,12 @@ LAGOON_OPS = {
     "unclose": ["/remove:d", "*{sid}"],          # снять запрет
     "open": ["/grant", "*{sid}:(OI)(CI)(M)"],    # разрешить читать, менять, создавать, удалять
     "unopen": ["/remove:g", "*{sid}"],           # снять разрешение
+    # Только «видеть саму папку» (атрибуты), без содержимого — для папок над открытой папкой.
+    # Claude Code перед чтением файла проверяет каждую папку на пути и без этого отказывается работать.
+    "attr": ["/grant", "*{sid}:(RA)"],
+    "unattr": ["/remove:g", "*{sid}"],
 }
-LAGOON_OP_ORDER = ["unopen", "unclose", "close", "open"]
+LAGOON_OP_ORDER = ["unopen", "unattr", "unclose", "close", "attr", "open"]
 
 # системные библиотеки Windows, через которые Harbor работает с правами, паролями и запуском
 _advapi = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -236,7 +291,9 @@ if ($u) {{
                 $acl = Get-Acl -LiteralPath $p
                 foreach ($r in $acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {{
                     if ($r.IdentityReference.Value -eq $sid) {{
-                        if ($r.AccessControlType -eq 'Deny') {{ $item.deny = $true }} else {{ $item.allow = $true }}
+                        if ($r.AccessControlType -eq 'Deny') {{ $item.deny = $true }}
+                        elseif (([int64]$r.FileSystemRights -band -bnot (128 -bor 1048576)) -eq 0) {{ $item.attr = $true }}
+                        else {{ $item.allow = $true }}
                     }}
                 }}
             }} catch {{ $item.error = $_.Exception.Message }}
@@ -318,15 +375,24 @@ def plural(n, forms):
     return f"{n} {form}"
 
 
-def lagoon_plan(cfg, state):
+def path_ancestors(path):
+    """Папки над path, без корня диска: C:\\a\\b\\c -> [C:\\a, C:\\a\\b]."""
+    return [str(p) for p in reversed(Path(path).parents) if str(p) != p.anchor]
+
+
+def lagoon_plan(cfg, state, attr_needed=()):
     """Что нужно сделать, чтобы реальные права совпали с тем, что в списках.
-    cfg — списки из harbor.json, state — {normcase(path): {"deny": bool, "allow": bool}}."""
+    cfg — списки из harbor.json, state — {normcase(path): {"deny", "allow", "attr": bool}},
+    attr_needed — папки, которые Lagoon должна «видеть» (без содержимого), чтобы добраться до открытых."""
     def actual(p, key):
         return state.get(os.path.normcase(p), {}).get(key, False)
 
+    needed = {os.path.normcase(p): p for p in attr_needed}
     ops = [("unopen", p) for p in cfg["removing_open"] if actual(p, "allow")]
+    ops += [("unattr", info["path"]) for key, info in state.items() if info.get("attr") and key not in needed]
     ops += [("unclose", p) for p in cfg["removing_closed"] if actual(p, "deny")]
     ops += [("close", p) for p in cfg["closed"] if not actual(p, "deny")]
+    ops += [("attr", p) for p in needed.values() if not actual(p, "attr")]
     ops += [("open", p) for p in cfg["open"] if not actual(p, "allow")]
     return sorted(ops, key=lambda op: LAGOON_OP_ORDER.index(op[0]))
 
@@ -426,25 +492,47 @@ class _Luid(ctypes.Structure):
 
 def lagoon_can_work_in(path, sid):
     """Может ли учётка с этим SID читать и создавать файлы в папке — спрашиваем у самой Windows."""
+    return _rights_for(path, sid) & 0x3 == 0x3  # FILE_LIST_DIRECTORY | FILE_ADD_FILE
+
+
+def lagoon_attr_needed(open_paths, sid):
+    """Папки над открытыми, которые Lagoon должна «видеть». Папку на пути Windows показывает,
+    если у учётки есть право смотреть содержимое родителя; где его нет, нужно право «видеть саму папку»."""
+    needed, listable = {}, {}
+    opened = {os.path.normcase(p) for p in open_paths}
+    for path in open_paths:
+        for folder in path_ancestors(path):
+            if os.path.normcase(folder) in opened:  # у открытой папки и так полный доступ
+                continue
+            parent = str(Path(folder).parent)
+            if parent not in listable:
+                listable[parent] = bool(_rights_for(parent, sid) & 0x1)  # FILE_LIST_DIRECTORY
+            if not listable[parent]:
+                needed.setdefault(os.path.normcase(folder), folder)
+    return list(needed.values())
+
+
+def _rights_for(path, sid):
+    """Какие права Windows даст учётке с этим SID на папку (маска доступа; 0 — ничего или не удалось узнать)."""
     psid, sd = ctypes.c_void_p(), ctypes.c_void_p()
     owner, group, dacl = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     rm, ctx = ctypes.c_void_p(), ctypes.c_void_p()
     try:
         if not _advapi.ConvertStringSidToSidW(sid, ctypes.byref(psid)):
-            return False
+            return 0
         if _advapi.GetNamedSecurityInfoW(str(path), 1, 1 | 2 | 4, ctypes.byref(owner), ctypes.byref(group),
                                          ctypes.byref(dacl), None, ctypes.byref(sd)) != 0:
-            return False
+            return 0
         if not _authz.AuthzInitializeResourceManager(1, None, None, None, None, ctypes.byref(rm)):
-            return False
+            return 0
         if not _authz.AuthzInitializeContextFromSid(0, psid, rm, None, _Luid(0, 0), None, ctypes.byref(ctx)):
-            return False
+            return 0
         granted, error = ctypes.wintypes.DWORD(), ctypes.wintypes.DWORD()
         request = _AuthzRequest(0x02000000, None, None, 0, None)  # MAXIMUM_ALLOWED
         reply = _AuthzReply(1, ctypes.pointer(granted), None, ctypes.pointer(error))
         if not _authz.AuthzAccessCheck(0, ctx, ctypes.byref(request), None, sd, None, 0, ctypes.byref(reply), None):
-            return False
-        return granted.value & 0x3 == 0x3  # FILE_LIST_DIRECTORY | FILE_ADD_FILE
+            return 0
+        return granted.value
     finally:
         if ctx:
             _authz.AuthzFreeContext(ctx)
@@ -489,27 +577,57 @@ class LagoonLaunchError(OSError):
     pass
 
 
+def _start_as(account, password, args, cwd, hidden=False, reasons=None):
+    """Запускает программу от имени другой учётки Windows. Возвращает PROCESS_INFORMATION."""
+    command = ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
+    si, pi = _StartupInfo(cb=ctypes.sizeof(_StartupInfo)), _ProcessInfo()
+    flags = 0x400  # CREATE_UNICODE_ENVIRONMENT
+    if hidden:
+        si.dwFlags, si.wShowWindow = 0x1, 0  # STARTF_USESHOWWINDOW, SW_HIDE
+        flags |= 0x08000000                   # CREATE_NO_WINDOW
+    # LOGON_WITH_PROFILE: окружение и настройки берутся из профиля этой учётки, а не из твоего
+    if not _advapi.CreateProcessWithLogonW(account, ".", password, 1, None, command,
+                                           flags, None, cwd, ctypes.byref(si), ctypes.byref(pi)):
+        err = ctypes.get_last_error()
+        common = {1326: "неверный пароль",
+                  1058: "выключена служба Windows «Вторичный вход в систему» (seclogon)"}
+        raise LagoonLaunchError(err, {**common, **(reasons or {})}.get(err, ctypes.FormatError(err)))
+    return pi
+
+
 def open_in_lagoon(account, password, sid, path):
     """Открывает папку в VS Code от имени Lagoon, на твоём рабочем столе."""
     exe = lagoon_vscode(sid)
-    command = ctypes.create_unicode_buffer(subprocess.list2cmdline([exe, path]))
-    si, pi = _StartupInfo(cb=ctypes.sizeof(_StartupInfo)), _ProcessInfo()
-    # LOGON_WITH_PROFILE: окружение и настройки берутся из профиля Lagoon, а не из твоего
-    ok = _advapi.CreateProcessWithLogonW(account, ".", password, 1, None, command,
-                                         0x400, None, path, ctypes.byref(si), ctypes.byref(pi))
-    if not ok:
-        err = ctypes.get_last_error()
-        reasons = {
-            1326: "неверный пароль",
-            2: f"у {account} не найден VS Code ({exe}). Зайди в учётку {account} и установи его.",
-            3: f"у {account} не найден VS Code ({exe}). Зайди в учётку {account} и установи его.",
-            5: f"у {account} нет доступа к папке проекта",
-            267: f"у {account} нет доступа к папке проекта",
-            1058: "выключена служба Windows «Вторичный вход в систему» (seclogon)",
-        }
-        raise LagoonLaunchError(err, reasons.get(err, ctypes.FormatError(err)))
+    missing = f"у {account} не найден VS Code ({exe}). Зайди в учётку {account} и установи его."
+    no_access = f"у {account} нет доступа к папке проекта"
+    pi = _start_as(account, password, [exe, path], path,
+                   reasons={2: missing, 3: missing, 5: no_access, 267: no_access})
     _kernel.CloseHandle(pi.hProcess)
     _kernel.CloseHandle(pi.hThread)
+
+
+def copy_to_lagoon_claude_md(account, password, source):
+    """Копирует файл в ~/.claude/CLAUDE.md учётки Lagoon. Сама Harbor в её профиль заглянуть не может,
+    поэтому копирует невидимая команда, запущенная от имени Lagoon (ей нужно уметь читать source)."""
+    src = str(source).replace("'", "''")
+    script = ("$ErrorActionPreference = 'Stop'\n"
+              "$dir = Join-Path $env:USERPROFILE '.claude'\n"
+              "New-Item -ItemType Directory -Force -Path $dir | Out-Null\n"
+              f"Copy-Item -LiteralPath '{src}' -Destination (Join-Path $dir 'CLAUDE.md') -Force\n")
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    pi = _start_as(account, password, ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                                       encoded], os.environ.get("SystemRoot", r"C:\Windows"), hidden=True)
+    try:
+        if _kernel.WaitForSingleObject(pi.hProcess, 30000) != 0:
+            raise OSError("копирование в Lagoon не закончилось за 30 секунд")
+        code = ctypes.wintypes.DWORD()
+        _kernel.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+        if code.value != 0:
+            raise OSError(f"Lagoon не смогла скопировать файл (код {code.value}). "
+                          f"Ей должна быть открыта папка {Path(source).parent}")
+    finally:
+        _kernel.CloseHandle(pi.hProcess)
+        _kernel.CloseHandle(pi.hThread)
 
 
 # ---------- оформление ----------
@@ -723,6 +841,7 @@ class Harbor(tk.Tk):
         if state != "iconic":  # свёрнутое в панель задач окно не меняет прошлое состояние
             win["zoomed"] = state == "zoomed"
         self.save()
+        self.leave_instructions(wait=True)  # несохранённые инструкции не пропадают
         self.destroy()
 
     def build_ui(self, select=0):
@@ -744,9 +863,12 @@ class Harbor(tk.Tk):
         self.data["theme"] = "light" if IS_DARK else "dark"
         self.save()
         view = self.view
+        self.leave_instructions()
         self.build_ui(select=self.current_group_index() or self.data.get("last_group", 0) or 0)
         if view == "lagoon":
             self.show_lagoon()
+        elif view == "instructions":
+            self.show_instructions()
 
     # --- левая колонка: папки ---
 
@@ -779,6 +901,10 @@ class Harbor(tk.Tk):
         lagoon_btn.configure(fg=CYAN, anchor="w")
         lagoon_btn.pack(fill="x", padx=10, pady=(8, 0))
         Tooltip(lagoon_btn, "Пространство для Claude: какие папки ему закрыты и открыты")
+        notes_btn = make_button(side, "✎  Инструкции Claude", self.show_instructions, "ghost")
+        notes_btn.configure(fg=CYAN, anchor="w")
+        notes_btn.pack(fill="x", padx=10, pady=(2, 0))
+        Tooltip(notes_btn, "Общий CLAUDE.md для всех проектов: как Claude общается и что о тебе знает")
 
         bottom = tk.Frame(side, bg=SIDEBAR_BG)
         bottom.pack(fill="x", padx=10, pady=(4, 12))
@@ -883,8 +1009,10 @@ class Harbor(tk.Tk):
         self.glow.pack(fill="x", padx=24, pady=(0, 14))
         self.glow.bind("<Configure>", self._draw_glow)
 
-        wrap = tk.Frame(main, bg=BG)
+        wrap = self.list_area = tk.Frame(main, bg=BG)  # список проектов или экран Lagoon
         wrap.pack(fill="both", expand=True, padx=(24, 6), pady=(0, 4))
+        self.editor_area = tk.Frame(main, bg=BG)       # редактор инструкций, показывается вместо списка
+        self.editor = None
         self.canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
         scroll = ttk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview,
                                style="Neon.Vertical.TScrollbar")
@@ -927,10 +1055,23 @@ class Harbor(tk.Tk):
             c.create_line(x, 1, x + 2, 1, fill="#%02x%02x%02x" % tuple(rgb), width=2)
 
     def _on_wheel(self, event):
+        if self.view == "instructions":  # у редактора своя прокрутка
+            return
         if self.list_frame.winfo_height() > self.canvas.winfo_height():
             self.canvas.yview_scroll(int(-event.delta / 120), "units")
 
+    def _show_area(self, name):
+        """Справа показывается либо список (проекты, Lagoon), либо редактор инструкций."""
+        if name == "editor":
+            self.list_area.pack_forget()
+            self.editor_area.pack(fill="both", expand=True, padx=(24, 12), pady=(0, 4), before=self.status)
+        else:
+            self.editor_area.pack_forget()
+            self.list_area.pack(fill="both", expand=True, padx=(24, 6), pady=(0, 4), before=self.status)
+
     def show_projects(self):
+        self.leave_instructions()
+        self._show_area("list")
         self.view = "projects"
         for w in self.list_frame.winfo_children():
             w.destroy()
@@ -1175,6 +1316,107 @@ class Harbor(tk.Tk):
             self.save()
             self.refresh_groups(select=self.current_group_index())
 
+    # --- общие инструкции для Claude ---
+
+    def show_instructions(self):
+        if self.view == "instructions":
+            return
+        self.view = "instructions"
+        self.groups_box.selection_clear(0, "end")
+        self.add_btn.pack_forget()
+        self.title_label.config(text="Инструкции Claude")
+        for w in self.editor_area.winfo_children():
+            w.destroy()
+        self._show_area("editor")
+
+        tk.Label(self.editor_area, text="Общие инструкции для всех проектов: как Claude общается и что он о тебе "
+                                        "знает. Claude читает их в начале каждого разговора. Правь здесь — Harbor "
+                                        "сам запишет их в CLAUDE.md твоей учётки и учётки Lagoon.",
+                 bg=BG, fg=MUTED, font=FONT_SMALL, anchor="w", justify="left",
+                 wraplength=int(600 * self.k)).pack(fill="x", pady=(0, 8))
+
+        foot = tk.Frame(self.editor_area, bg=BG)
+        foot.pack(side="bottom", fill="x", pady=(8, 0))
+        self.editor_note = tk.Label(foot, text="", bg=BG, fg=MUTED, font=FONT_SMALL, anchor="w", justify="left",
+                                    wraplength=int(480 * self.k))
+        self.editor_note.pack(side="left", fill="x", expand=True)
+        make_button(foot, "Сохранить", self.save_instructions_ui, "primary").pack(side="right")
+
+        box = tk.Frame(self.editor_area, bg=CARD_BG, highlightthickness=1, highlightbackground=BORDER)
+        box.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(box, orient="vertical", style="Neon.Vertical.TScrollbar")
+        self.editor = tk.Text(box, bg=CARD_BG, fg=TEXT, insertbackground=CYAN, selectbackground=SELECT_BG,
+                              selectforeground=TEXT, relief="flat", wrap="word", undo=True,
+                              font=("Consolas", 11), padx=14, pady=12, yscrollcommand=scroll.set)
+        scroll.configure(command=self.editor.yview)
+        scroll.pack(side="right", fill="y")
+        self.editor.pack(side="left", fill="both", expand=True)
+        self.editor.insert("1.0", load_instructions())
+        self.editor.edit_reset()
+        self.editor.edit_modified(False)
+        # по коду клавиши, а не по букве: в русской раскладке Ctrl+S приходит как Ctrl+«ы»
+        self.editor.bind("<Control-KeyPress>", self._editor_hotkey)
+        self.editor.bind("<<Modified>>", lambda e: self._editor_changed())
+        self.editor.focus_set()
+        self._editor_note("Ctrl+S — сохранить. При переходе на другой экран Harbor сохранит сам.")
+
+    def _editor_hotkey(self, event):
+        if event.keycode == 83:  # клавиша S в любой раскладке
+            self.save_instructions_ui()
+            return "break"
+        return None
+
+    def _editor_note(self, text, fg=None):
+        if self.editor and self.editor.winfo_exists():
+            self.editor_note.configure(text=text, fg=fg or MUTED)
+
+    def _editor_changed(self):
+        if self.editor.edit_modified():
+            self._editor_note("Есть несохранённые изменения", VIOLET)
+
+    def leave_instructions(self, wait=False):
+        """Уходя с экрана инструкций, сохраняем несохранённое (wait=True — при закрытии Harbor)."""
+        if self.view == "instructions" and self.editor and self.editor.winfo_exists() and self.editor.edit_modified():
+            self.save_instructions_ui(wait=wait)
+
+    def save_instructions_ui(self, wait=False):
+        text = self.editor.get("1.0", "end-1c")
+        try:
+            save_instructions(text)
+        except OSError as e:
+            show_message(self, "Инструкции", f"Не удалось сохранить:\n{e}")
+            return
+        self.editor.edit_modified(False)
+
+        account, sid = self.lagoon_cfg()["account"], self.lagoon_sid()
+        password = load_lagoon_password(account) if sid else None
+        if not sid:
+            self._editor_note("✓ Сохранено", CYAN)
+            return
+        if not password:
+            self._editor_note("✓ Сохранено у тебя. В Lagoon скопирую, когда будет сохранён её пароль "
+                              "(экран Lagoon → «задать сейчас»).", VIOLET)
+            return
+        self._editor_note("Сохранено у тебя, копирую в Lagoon…", VIOLET)
+
+        def work():
+            try:
+                copy_to_lagoon_claude_md(account, password, INSTRUCTIONS_FILE)
+            except OSError as e:
+                return e
+
+        def done(error):
+            if error is None:
+                self._editor_note("✓ Сохранено у тебя и в Lagoon", CYAN)
+            else:
+                text = error.strerror if isinstance(error, LagoonLaunchError) else str(error)
+                self._editor_note(f"Сохранено у тебя, но не в Lagoon: {text}", ERROR)
+
+        if wait:  # Harbor закрывается: ждём копирования здесь же, фоновый поток не успеет
+            work()
+        else:
+            self.run_in_background(work, done)
+
     # --- Lagoon: пространство для Claude ---
 
     def run_in_background(self, work, done):
@@ -1203,11 +1445,19 @@ class Harbor(tk.Tk):
                 cfg[key] = []
         return cfg
 
+    def _lagoon_attr_needed(self):
+        account = (self.lagoon_state or {}).get("account")
+        if not account:
+            return []
+        return lagoon_attr_needed(self.lagoon_cfg()["open"], account["sid"])
+
     def _lagoon_actual(self, path, key):
         state = self.lagoon_state or {}
         return state.get("paths", {}).get(os.path.normcase(path), {}).get(key, False)
 
     def show_lagoon(self):
+        self.leave_instructions()
+        self._show_area("list")
         self.view = "lagoon"
         self.groups_box.selection_clear(0, "end")
         self.add_btn.pack_forget()
@@ -1223,7 +1473,8 @@ class Harbor(tk.Tk):
         self.lagoon_busy = "reading"
         cfg = self.lagoon_cfg()
         seen, paths = set(), []
-        for p in cfg["closed"] + cfg["open"] + cfg["removing_closed"] + cfg["removing_open"] + fixed_drive_roots():
+        above = [a for p in cfg["open"] + cfg["removing_open"] for a in path_ancestors(p)]
+        for p in cfg["closed"] + cfg["open"] + cfg["removing_closed"] + cfg["removing_open"] + fixed_drive_roots() + above:
             if os.path.normcase(p) not in seen:
                 seen.add(os.path.normcase(p))
                 paths.append(p)
@@ -1346,7 +1597,13 @@ class Harbor(tk.Tk):
         note("Открытое внутри закрытого работает как исключение: например, одна папка внутри закрытого диска.")
 
         # применение
-        plan = lagoon_plan(cfg, state.get("paths", {})) if state and not state.get("error") else []
+        attr_needed = self._lagoon_attr_needed()
+        if attr_needed:
+            line = note(f"Ещё {plural(len(attr_needed), ('папку', 'папки', 'папок'))} над открытыми Lagoon может "
+                        "только видеть — без содержимого. Иначе Claude не доберётся до открытых папок: "
+                        "он проверяет каждую папку на пути. Наведи, чтобы увидеть список.")
+            Tooltip(line, "\n".join(attr_needed))
+        plan = lagoon_plan(cfg, state.get("paths", {}), attr_needed) if state and not state.get("error") else []
         foot = tk.Frame(f, bg=BG)
         foot.pack(fill="x", pady=(20, 8), padx=(0, 12))
         if self.lagoon_busy == "applying":
@@ -1480,10 +1737,11 @@ class Harbor(tk.Tk):
         state = self.lagoon_state
         if self.lagoon_busy or not state or not state.get("account"):
             return
-        plan = lagoon_plan(cfg, state["paths"])
+        plan = lagoon_plan(cfg, state["paths"], self._lagoon_attr_needed())
         if not plan:
             return
-        words = {"close": "закрыть", "unclose": "снять запрет", "open": "открыть", "unopen": "снять доступ"}
+        words = {"close": "закрыть", "unclose": "снять запрет", "open": "открыть", "unopen": "снять доступ",
+                 "attr": "разрешить видеть папку (без содержимого)", "unattr": "больше не видеть папку"}
         lines = "\n".join(f"• {words[a]}: {p}" for a, p in plan)
         slow = any(a in ("close", "unclose") and re.fullmatch(r"[A-Za-z]:\\", p) for a, p in plan)
         if not ask_yes_no(self, "Применить", f"Изменения для учётки «{cfg['account']}»:\n\n{lines}\n\n"
@@ -1533,7 +1791,85 @@ class Harbor(tk.Tk):
             show_message(self, "Harbor", f"Не удалось сохранить {DATA_FILE.name}:\n{e}")
 
 
+def run_in_lagoon_cli(args):
+    """harbor.pyw --run-in-lagoon <программа> [аргументы]: запускает программу от имени Lagoon
+    с сохранённым паролем. Для ярлыков вроде «OpenCode в Lagoon»."""
+    cfg = load_data().get("lagoon")
+    account = cfg.get("account", LAGOON_DEFAULT_ACCOUNT) if isinstance(cfg, dict) else LAGOON_DEFAULT_ACCOUNT
+
+    def fail(text):
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("Harbor · Lagoon", text, parent=root)
+        root.destroy()
+
+    if not args:
+        return fail("Не указано, какую программу запустить.")
+    password = load_lagoon_password(account)
+    if not password:
+        return fail(f"Пароль {account} не сохранён. Открой Harbor и открой любой проект в Lagoon — "
+                    "Harbor спросит пароль и запомнит его.")
+    try:
+        pi = _start_as(account, password, args, os.path.dirname(args[0]) or None,
+                       reasons={2: f"у {account} не найдена программа {args[0]}",
+                                3: f"у {account} не найдена программа {args[0]}"})
+        _kernel.CloseHandle(pi.hProcess)
+        _kernel.CloseHandle(pi.hThread)
+    except LagoonLaunchError as e:
+        hint = " Открой Harbor и открой проект в Lagoon — он спросит новый пароль." if e.errno == 1326 else ""
+        fail(f"Не удалось запустить {Path(args[0]).stem} в Lagoon: {e.strerror}.{hint}")
+
+
+def already_running():
+    """Harbor уже открыт у этого пользователя? Тогда показывает его окно и возвращает True."""
+    global _single_instance_mutex
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _kernel.CreateMutexW.restype = ctypes.wintypes.HANDLE
+    name = "Local\\Harbor.ProjectLauncher." + os.environ.get("USERNAME", "")
+    pid_file = Path(tempfile.gettempdir()) / "harbor.pid"
+    _single_instance_mutex = _kernel.CreateMutexW(None, False, name)
+    if not _single_instance_mutex or ctypes.get_last_error() != 183:  # ERROR_ALREADY_EXISTS
+        try:
+            pid_file.write_text(str(os.getpid()))
+        except OSError:
+            pass
+        return False
+    try:
+        first_pid = int(pid_file.read_text())
+    except (OSError, ValueError):
+        first_pid = 0
+
+    found = []
+    cls, title = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(64)
+
+    @ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+    def check(hwnd, _):
+        user32.GetClassNameW(hwnd, cls, 64)
+        user32.GetWindowTextW(hwnd, title, 64)
+        pid = ctypes.wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == first_pid and cls.value == "TkTopLevel" and title.value == "Harbor":
+            found.append(hwnd)
+            return False
+        return True
+
+    for _ in range(30):  # первое окно могло ещё не успеть появиться
+        user32.EnumWindows(check, 0)
+        if found:
+            hwnd = found[0]
+            user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)  # SW_RESTORE / SW_SHOW
+            user32.SetForegroundWindow(hwnd)
+            break
+        time.sleep(0.1)
+    return True
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--run-in-lagoon":
+        run_in_lagoon_cli(sys.argv[2:])
+        sys.exit()
+    if already_running():
+        sys.exit()
     try:
         # чтобы в панели задач была своя иконка, а не иконка Python
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Harbor.ProjectLauncher")
