@@ -1,14 +1,11 @@
-# личные данные — список проектов с путями на этом компьютере
+# personal data: project list with local paths, shared Claude instructions
 harbor.json
 harbor.tmp
 harbor.broken.json
+claude-instructions.md
 
 venv/
 .venv/
 __pycache__/
 *.pyc
 .vscode/
-
-# исходное ТЗ
-Текстовый документ.txt
-claude-instructions.md
